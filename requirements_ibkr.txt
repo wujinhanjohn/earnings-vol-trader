@@ -1,0 +1,5 @@
+FreeSimpleGUI==5.1.1
+numpy>=2.1
+scipy>=1.15
+pandas>=2.0
+ib_async>=1.0.0
