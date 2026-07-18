@@ -21,7 +21,9 @@ See README.md for the full safety model and workflow.
 import argparse
 from datetime import date
 
-from calculator_ibkr import _print_result, compute_recommendation, run_check
+from calculator_ibkr import (
+    INCOMPLETE_GREEKS_PREFIX, _print_result, compute_recommendation, run_check,
+)
 from exit_monitor import run_monitor
 from ibkr_client import HOST, PAPER_PORTS, PORT, IBKRClient
 from trade_config import DEFAULTS
@@ -121,18 +123,34 @@ def cmd_screen(args, client=None):
             _print_result(res)
             if earnings:
                 print(f"  earnings           {earnings}")
-            rating = res["rating"] if isinstance(res, dict) else "Error"
+            # a partial-greeks abort is a SKIP, not a gate verdict: the
+            # ticker was never screened, so it must not read as rejected
+            if isinstance(res, dict):
+                rating = res["rating"]
+            elif res.startswith(INCOMPLETE_GREEKS_PREFIX):
+                rating = "Skipped (incomplete greeks - transient, re-run)"
+            else:
+                rating = "Error"
             rows.append((symbol, earnings, rating))
     finally:
         if own_conn:
             client.disconnect()
 
     passes = [(s, e) for s, e, rating in rows if rating == "Recommended"]
+    skipped = [s for s, e, rating in rows if rating.startswith("Skipped")]
     print()
     print("=" * 74)
-    print(f"SCREEN SUMMARY: {len(passes)} of {len(rows)} ticker(s) passed")
+    summary = f"SCREEN SUMMARY: {len(passes)} of {len(rows)} ticker(s) passed"
+    if skipped:
+        summary += f", {len(skipped)} skipped (incomplete data - re-run)"
+    print(summary)
     for symbol, earnings, rating in rows:
-        mark = "PASS" if rating == "Recommended" else "FAIL"
+        if rating == "Recommended":
+            mark = "PASS"
+        elif rating.startswith("Skipped"):
+            mark = "SKIP"
+        else:
+            mark = "FAIL"
         print(f"  {mark}  {symbol:<6} {rating}")
     for symbol, earnings in passes:
         print(
@@ -207,7 +225,7 @@ def build_parser():
     )
     common.add_argument(
         "--data-type", type=int, choices=[1, 3, 4], default=None,
-        help="1=live, 3=delayed, 4=delayed-frozen (default)",
+        help="1=live (default), 3=delayed, 4=delayed-frozen",
     )
 
     parser = argparse.ArgumentParser(

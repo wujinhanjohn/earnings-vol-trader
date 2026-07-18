@@ -9,8 +9,9 @@ no live IBKR socket. Run: python3 test_exit_monitor.py
 
 import os
 from datetime import date, datetime
+from types import SimpleNamespace
 
-from test_screener import FakeTicker, d
+from test_screener import FMT, FakeTicker, d
 from test_trader import (
     Capture, FakeEntryIB, no_input_allowed, opt_position, read_log,
     scripted_input, tmp_cfg,
@@ -164,17 +165,69 @@ def test_guard_itm_near_expiry_closes():
     print("guard (front leg ITM near expiry) OK")
 
 
-def test_guard_stale_data_closes():
-    # quotes are fine (combo mid 1.50) but greeks come back None -> guard
-    fake = FakeEntryIB(greeks=False)
+def test_profit_target_fires_with_absent_greeks():
+    # fresh quotes with the mid AT target, but greeks straggle (a routine,
+    # quote-independent IBKR farm transient - measured 5/22 contracts in
+    # one batch): no exit decision consumes IV/vega, so the profit target
+    # must fire and close at the quotes-priced limit - NOT guard_stale
+    # force-closing "for staleness" on data the exit never needed
+    fake = FakeEntryIB(greeks=False, mid_by_days={7: 3.0, 14: 4.9})
     cfg = exit_cfg()
     ps.save_positions(cfg.positions_file, [make_record()])
     record, result = one_outcome(IBKRClient(ib=fake), cfg)
-    assert result.status == "closed" and result.avg_exit_price == 1.45
+    assert result.status == "closed" and result.avg_exit_price == 1.85
     [rec] = ps.load_positions(cfg.positions_file)
     assert rec.status == "closed"
-    assert "stale" in rec.exit_reason and "implied vol" in rec.exit_reason
-    print("guard (stale greeks) closes armed position OK")
+    assert "profit target" in rec.exit_reason, rec.exit_reason
+    assert "stale" not in rec.exit_reason, rec.exit_reason
+    # the greeks gap is still surfaced - as an advisory, not a trigger
+    events = [r["event"] for r in read_log(cfg)]
+    assert "greeks_advisory" in events and "exited" in events, events
+    print("profit target fires despite absent greeks (advisory only) OK")
+
+
+def test_stale_greeks_advisory_no_trigger():
+    # greeks missing, quotes fine, mid neutral (1.50 = entry): NO trigger
+    # fires and no order is placed; the greeks gap is printed and logged
+    # as an advisory only
+    fake = FakeEntryIB(greeks=False)
+    cfg = exit_cfg()
+    ps.save_positions(cfg.positions_file, [make_record()])
+    cap = Capture()
+    outcomes = em.check_positions(IBKRClient(ib=fake), cfg, now=NOW,
+                                  input_fn=no_input_allowed, print_fn=cap)
+    assert outcomes == [] and fake.place_calls == []
+    [rec] = ps.load_positions(cfg.positions_file)
+    assert rec.status == "open"
+    assert any("greeks advisory" in line for line in cap.lines), cap.lines
+    assert [r["event"] for r in read_log(cfg)] == ["greeks_advisory"]
+    print("absent greeks alone: advisory, no trigger, no order OK")
+
+
+def test_stale_quote_still_guards():
+    # a leg with only a LAST tick - no fresh bid/ask pair this window - is
+    # a PRICING problem: guard_stale still fires, and with no priceable
+    # mid the exit blocks (an exit limit is never priced off leftovers)
+    class LastOnlyIB(FakeEntryIB):
+        def reqTickers(self, *contracts):
+            out = super().reqTickers(*contracts)
+            for t in out:
+                if getattr(t.contract, "secType", "") == "OPT":
+                    t.last = (t.bid + t.ask) / 2.0
+                    t.bid = t.ask = float("nan")
+            return out
+
+    fake = LastOnlyIB()
+    cfg = exit_cfg()
+    ps.save_positions(cfg.positions_file, [make_record()])
+    record, result = one_outcome(IBKRClient(ib=fake), cfg)
+    assert result.status == "blocked", result
+    assert fake.place_calls == [], "a stale-quote guard must never submit"
+    [rec] = ps.load_positions(cfg.positions_file)
+    assert rec.status == "open"
+    blocked = [r for r in read_log(cfg) if r["event"] == "exit_blocked"]
+    assert blocked and "snapshot window" in blocked[0]["reason"], blocked
+    print("stale quote (last-only) still fires the guard and blocks OK")
 
 
 def test_unpriceable_exit_fails_closed():
@@ -192,8 +245,87 @@ def test_unpriceable_exit_fails_closed():
     assert fake.place_calls == [], "an unpriceable exit must never submit"
     [rec] = ps.load_positions(cfg.positions_file)
     assert rec.status == "open", "stays tracked for the next cycle"
-    assert [r["event"] for r in read_log(cfg)] == ["exit_blocked"]
+    # all-NaN tickers also lack greeks: that part is advisory-logged,
+    # while the missing QUOTES drive the guard and the block
+    assert [r["event"] for r in read_log(cfg)] == \
+        ["greeks_advisory", "exit_blocked"]
     print("unpriceable exit fails closed (no market orders) OK")
+
+
+class SessionCachedEntryIB(FakeEntryIB):
+    """FakeEntryIB with ib_async's REAL market-data semantics, which the
+    plain fakes gloss over:
+    - one session-cached Ticker per contract (Wrapper.startTicker): a
+      resubscription returns the SAME object with all old fields intact;
+    - a fresh subscription starts EMPTY, and data is only delivered while
+      the event loop runs, i.e. during sleep() with the line subscribed.
+    This is the environment where greeks-only readiness breaks the poll on
+    the first check with zero sleeps, freezing the monitor's data."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.wrapper = SimpleNamespace(tickers={})
+
+    def reqMktData(self, contract, genericTickList="", snapshot=False,
+                   regulatorySnapshot=False, mktDataOptions=None):
+        assert snapshot is False and genericTickList == ""
+        self.mkt_data_requests += 1
+        self.mkt_data_active.append(contract)
+        self.mkt_data_max_active = max(
+            self.mkt_data_max_active, len(self.mkt_data_active)
+        )
+        key = hash(contract)
+        ticker = self.wrapper.tickers.get(key)
+        if ticker is None:
+            ticker = FakeTicker(contract)  # empty: NaN quotes, no greeks
+            self.wrapper.tickers[key] = ticker
+        return ticker
+
+    def sleep(self, seconds):
+        super().sleep(seconds)  # keep the fill-script machinery working
+        # event loop runs: deliver current data to ACTIVE subscriptions only
+        for contract in self.mkt_data_active:
+            ticker = self.wrapper.tickers.get(hash(contract))
+            if ticker is None:
+                continue
+            if getattr(contract, "secType", "") == "STK":
+                ticker.bid, ticker.ask = self.spot - 0.1, self.spot + 0.1
+                continue
+            exp = contract.lastTradeDateOrContractMonth
+            mid = self.mid_by_exp.get(exp, 3.0)
+            ticker.bid, ticker.ask = mid - 0.1, mid + 0.1
+            iv = self.iv_by_exp.get(exp) if self.greeks else None
+            if iv:
+                ticker.modelGreeks = SimpleNamespace(
+                    impliedVol=iv, vega=self.vega_by_exp.get(exp)
+                )
+
+
+def test_monitor_cycle2_prices_fresh_and_fires_profit_target():
+    # Regression guard: cycle 1 subscribes fresh (neutral mids, no trigger)
+    # and leaves the legs' Tickers in the session cache. On cycle 2 the
+    # monitor gets those cached Tickers back and must STILL hold the window
+    # open, receive the NEW quotes, price the combo, and fire the profit
+    # target - not break instantly on cached greeks with reset quotes and
+    # stay blocked forever.
+    fake = SessionCachedEntryIB()  # mids 3.0 / 4.5 -> combo mid 1.50
+    client = IBKRClient(ib=fake)
+    cfg = exit_cfg()
+    ps.save_positions(cfg.positions_file, [make_record()])
+
+    out1 = em.check_positions(client, cfg, now=NOW,
+                              input_fn=no_input_allowed, print_fn=Capture())
+    assert out1 == [], "neutral mids must not trigger on cycle 1"
+
+    # the market moves: combo mid 4.90 - 3.00 = 1.90 >= 1.50 * 1.25
+    fake.mid_by_exp[d(14).strftime(FMT)] = 4.9
+    record, result = one_outcome(client, cfg)
+    assert result.status == "closed" and result.filled_quantity == 1, result
+    assert result.avg_exit_price == 1.85, "limit = fresh mid 1.90 - 0.05"
+    [rec] = ps.load_positions(cfg.positions_file)
+    assert rec.status == "closed" and "profit target" in rec.exit_reason
+    assert fake.mkt_data_active == [], "no leaked subscriptions"
+    print("monitor cycle 2 prices fresh data and fires profit target OK")
 
 
 def test_no_trigger_no_order():
@@ -457,8 +589,11 @@ if __name__ == "__main__":
     test_stop_loss_closes_armed()
     test_time_exit_closes_armed()
     test_guard_itm_near_expiry_closes()
-    test_guard_stale_data_closes()
+    test_profit_target_fires_with_absent_greeks()
+    test_stale_greeks_advisory_no_trigger()
+    test_stale_quote_still_guards()
     test_unpriceable_exit_fails_closed()
+    test_monitor_cycle2_prices_fresh_and_fires_profit_target()
     test_no_trigger_no_order()
     test_unarmed_alerts_and_waits()
     test_startup_reconcile_missed_time_exit()

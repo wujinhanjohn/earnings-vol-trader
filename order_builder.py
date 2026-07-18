@@ -73,10 +73,54 @@ class OrderTicket:
     order: object               # the LimitOrder (never placed by this module)
     what_if: object = None      # ib OrderState from whatIfOrder, if it ran
     what_if_error: str = None
+    front_quote_age_s: float = None  # seconds from the leg's bid/ask pair
+    back_quote_age_s: float = None   # arriving to the ticket being built
     created_at: datetime = field(default_factory=datetime.now)
 
 
 # ------------------------------------------------------- construction rules
+
+def _require_fresh_quote(client, leg_name, contract, ticker, cfg):
+    """Fail closed unless this leg holds a usable bid/ask pair that arrived
+    during the entry's OWN streaming window.
+
+    The client resets carried-in quote fields on reused session-cached
+    Tickers at subscribe time, so a missing bid/ask here means no fresh
+    quote arrived - stale-looking data from an earlier subscription (e.g.
+    the screening pass minutes ago) can never price the entry. Raises
+    OrderRefused naming the leg and the reason."""
+    strike = getattr(contract, "strike", None)
+    label = (
+        f"{leg_name} leg "
+        f"{getattr(contract, 'lastTradeDateOrContractMonth', '?')} "
+        f"{strike:g} {cfg.right}" if strike is not None
+        else f"{leg_name} leg"
+    )
+    if ticker is None:
+        raise OrderRefused(f"{label}: no ticker returned for the contract")
+    missing = [
+        name for name in ("bid", "ask")
+        if not _valid(getattr(ticker, name, None))
+    ]
+    if missing:
+        window = f"{client.stream_timeout:g}s streaming window"
+        if client.quote_was_stale(contract.conId):
+            raise OrderRefused(
+                f"{label}: stale quote - carried-in bid/ask from an earlier "
+                f"subscription were discarded and no fresh "
+                f"{'/'.join(missing)} arrived within the {window}; "
+                "refusing to price the entry"
+            )
+        raise OrderRefused(
+            f"{label}: no {'/'.join(missing)} arrived within the {window}; "
+            "refusing to price the entry"
+        )
+    if client.quote_age(contract.conId) is None:
+        raise OrderRefused(
+            f"{label}: cannot confirm the bid/ask arrived during this "
+            "entry's streaming window; refusing to price the entry"
+        )
+
 
 def assert_net_long_vega(front_action, back_action, front_vega, back_vega):
     """Enforce the structure direction in code, not just config.
@@ -195,8 +239,15 @@ def build_entry_ticket(client, symbol, cfg=DEFAULTS):
         client, symbol, spot, cfg
     )
 
-    tickers = {t.contract.conId: t for t in client.snapshot_tickers(front, back)}
+    # 'iv+quote' holds the streaming window open until each leg has BOTH
+    # usable greeks and a usable bid/ask pair (greeks and quotes stream
+    # independently and race; greeks-only readiness can tear the
+    # subscription down before quotes land)
+    tickers = {t.contract.conId: t for t in client.snapshot_tickers(
+        front, back, require="iv+quote")}
     f_tkr, b_tkr = tickers.get(front.conId), tickers.get(back.conId)
+    _require_fresh_quote(client, "front", front, f_tkr, cfg)
+    _require_fresh_quote(client, "back", back, b_tkr, cfg)
     front_mid, back_mid = _mid_price(f_tkr), _mid_price(b_tkr)
     if front_mid is None or back_mid is None:
         raise OrderRefused(
@@ -257,7 +308,14 @@ def build_entry_ticket(client, symbol, cfg=DEFAULTS):
         order=order,
         what_if=what_if,
         what_if_error=what_if_err,
+        front_quote_age_s=client.quote_age(front.conId),
+        back_quote_age_s=client.quote_age(back.conId),
     )
+
+
+def _quote_age_str(age_s):
+    """Display form of a leg's quote age at ticket-build time."""
+    return "quote age n/a" if age_s is None else f"quote {age_s:.1f}s old"
 
 
 def format_ticket(t):
@@ -268,9 +326,11 @@ def format_ticket(t):
         "=" * 74,
         f"{t.symbol}   {t.strategy}   (net debit, {FRONT_ACTION} front / {BACK_ACTION} next)",
         f"  LEG 1: {FRONT_ACTION:<4} {t.quantity}  {t.symbol} {t.front_expiry} "
-        f"{t.strike:g} {t.right}   ({t.front_dte:>3} DTE)  mid {t.front_mid:.2f}",
+        f"{t.strike:g} {t.right}   ({t.front_dte:>3} DTE)  mid {t.front_mid:.2f}  "
+        f"({_quote_age_str(t.front_quote_age_s)})",
         f"  LEG 2: {BACK_ACTION:<4} {t.quantity}  {t.symbol} {t.back_expiry} "
-        f"{t.strike:g} {t.right}   ({t.back_dte:>3} DTE)  mid {t.back_mid:.2f}",
+        f"{t.strike:g} {t.right}   ({t.back_dte:>3} DTE)  mid {t.back_mid:.2f}  "
+        f"({_quote_age_str(t.back_quote_age_s)})",
         f"  quantity          {t.quantity} spread(s)",
         f"  limit (debit)     {t.limit_price:.2f} per spread, DAY",
         f"  est max loss      ${t.est_max_loss:,.2f}  (debit x 100 x qty)",

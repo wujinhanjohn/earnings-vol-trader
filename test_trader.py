@@ -75,6 +75,279 @@ def test_screener_accepts_client_or_raw_fake():
     print("compute_recommendation accepts IBKRClient and raw fake OK")
 
 
+def test_snapshot_tickers_batches_and_cancels():
+    from ib_async import Option
+
+    fake = FakeIB()
+    client = IBKRClient(ib=fake, line_budget=4)
+    contracts = [
+        Option("AAPL", exp, 100.0, right, "SMART")
+        for exp in fake.exps for right in ("C", "P")
+    ]
+    client.qualify(*contracts)
+    assert all(c.conId for c in contracts)
+
+    tickers = client.snapshot_tickers(*contracts)
+    assert len(tickers) == len(contracts) == 10
+    assert all(t.contract is c for t, c in zip(tickers, contracts)), \
+        "tickers must come back one per contract, in order"
+    assert fake.mkt_data_requests == 10
+    assert fake.mkt_data_max_active <= 4, \
+        "line_budget must cap simultaneous market data lines"
+    assert fake.mkt_data_active == [], "every batch must be fully cancelled"
+
+    # a subscribe failure mid-batch must still cancel what was opened
+    class BoomMktDataIB(FakeIB):
+        def reqMktData(self, contract, *args, **kw):
+            if len(self.mkt_data_active) == 2:
+                raise ConnectionError("dropped mid-batch")
+            return super().reqMktData(contract, *args, **kw)
+
+    fake_boom = BoomMktDataIB()
+    try:
+        IBKRClient(ib=fake_boom, line_budget=4).snapshot_tickers(*contracts[:4])
+        raise AssertionError("the subscribe failure must propagate")
+    except ConnectionError:
+        pass
+    assert fake_boom.mkt_data_requests == 2
+    assert fake_boom.mkt_data_active == [], \
+        "subscriptions opened before the failure must be cancelled"
+    print("snapshot_tickers batching + cancellation (no leaks) OK")
+
+
+def test_benign_error_filter():
+    # allowlisted IBKR error codes are suppressed from default output but
+    # print under IBKR_STREAM_DIAG=1; anything unlisted always passes; the
+    # counts feed a one-line summary that disconnect() prints and resets
+    import logging
+
+    import ibkr_client
+
+    def record(msg, level=logging.ERROR):
+        return logging.LogRecord(
+            "ib_async.wrapper", level, __file__, 0, msg, (), None
+        )
+
+    filt = ibkr_client._benign_error_filter
+    filt.counts = {}
+    assert "IBKR_STREAM_DIAG" not in os.environ
+
+    benign = record(
+        "Error 10091, reqId 12: Part of requested market data "
+        "requires additional subscription"
+    )
+    assert filt.filter(benign) is False, "allowlisted code must be suppressed"
+    assert filt.filter(benign) is False
+    assert filt.filter(record("Error 10089, reqId 7: not subscribed")) is False
+    assert filt.filter(record("Error 300, reqId 7: Can't find EId")) is False
+    assert filt.filter(record("Error 200, reqId 9: No security definition")), \
+        "codes off the allowlist must keep printing"
+    assert filt.filter(record("Peer closed connection.")), \
+        "non-IBKR-error lines must pass untouched"
+
+    os.environ["IBKR_STREAM_DIAG"] = "1"
+    try:
+        assert filt.filter(benign) is True, \
+            "diag mode must print suppressed codes"
+    finally:
+        del os.environ["IBKR_STREAM_DIAG"]
+
+    summary = ibkr_client.consume_suppressed_error_summary()
+    assert summary == "suppressed: 10091 x3, 10089 x1, 300 x1", summary
+    assert ibkr_client.consume_suppressed_error_summary() is None, \
+        "consuming the summary must reset the counts"
+
+    # disconnect() ends the run's accounting by printing the summary line
+    import contextlib
+    import io
+
+    filt.counts = {10091: 22, 10089: 1, 300: 1}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        IBKRClient(ib=FakeIB()).disconnect()
+    assert out.getvalue().strip() == "suppressed: 10091 x22, 10089 x1, 300 x1"
+    out2 = io.StringIO()
+    with contextlib.redirect_stdout(out2):
+        IBKRClient(ib=FakeIB()).disconnect()
+    assert out2.getvalue() == "", "no summary line when nothing was suppressed"
+
+    # the filter must be attached to the logger ib_async actually uses
+    ibkr_client.install_benign_error_filter()
+    ibkr_client.install_benign_error_filter()
+    wrapper_logger = logging.getLogger("ib_async.wrapper")
+    assert wrapper_logger.filters.count(filt) == 1, "install must be idempotent"
+    print("benign error filter (suppress/diag/summary) OK")
+
+
+class FakeErrorEvent:
+    """Minimal ib.errorEvent stand-in: += / -= subscription plus emit."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def __isub__(self, handler):
+        self.handlers.remove(handler)
+        return self
+
+    def emit(self, *args):
+        for handler in list(self.handlers):
+            handler(*args)
+
+
+def test_spot_10089_skips_wait_and_falls_back():
+    # a 10089-refused subscription never delivers a tick; the streaming
+    # wait must stop for that reqId immediately so spot_price goes straight
+    # to the daily-close fallback instead of burning the full window
+    from ib_async import Stock
+
+    class NoDataIB(FakeIB):
+        """Stock ticker that never receives any quote or close."""
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.sleeps = 0
+
+        def reqTickers(self, *contracts):
+            return [FakeTicker(c) for c in contracts]
+
+        def sleep(self, seconds):
+            self.sleeps += 1
+
+    class RefusedTopOfBookIB(NoDataIB):
+        """Same, but IBKR refuses the subscription with 10089 (mapped to
+        its reqId via a wrapper.reqId2Ticker like ib_async's)."""
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.errorEvent = FakeErrorEvent()
+            self.wrapper = SimpleNamespace(reqId2Ticker={})
+            self._req_seq = 900
+
+        def reqMktData(self, contract, *args, **kw):
+            ticker = super().reqMktData(contract, *args, **kw)
+            self._req_seq += 1
+            self.wrapper.reqId2Ticker[self._req_seq] = ticker
+            self.errorEvent.emit(
+                self._req_seq, 10089,
+                "Requested market data requires additional subscription",
+                contract,
+            )
+            return ticker
+
+    fake = RefusedTopOfBookIB()
+    client = IBKRClient(ib=fake)
+    [stock] = fake.qualifyContracts(Stock("AAPL", "SMART", "USD"))
+    price = client.spot_price(stock)
+    assert price == fake.reqHistoricalData(stock)[-1].close, \
+        "refused spot must resolve from the daily-close fallback"
+    assert fake.sleeps == 0, "10089 must stop the streaming wait immediately"
+    assert fake.mkt_data_active == [], "the refused line must still be cancelled"
+    assert len(fake.errorEvent.handlers) == 0, \
+        "the errorEvent handler must be detached at teardown"
+
+    # without a 10089 the full window still runs (only an explicit refusal
+    # may cut the wait short)
+    fake2 = NoDataIB()
+    client2 = IBKRClient(ib=fake2, stream_timeout=1.0, stream_poll=0.25)
+    [stock2] = fake2.qualifyContracts(Stock("MSFT", "SMART", "USD"))
+    price2 = client2.spot_price(stock2)
+    assert price2 == fake2.reqHistoricalData(stock2)[-1].close
+    assert fake2.sleeps == 4, "no refusal: the wait must run to the deadline"
+    print("spot 10089 refusal skips the wait, daily-close fallback OK")
+
+
+def test_10089_refusal_exempts_only_its_own_contract():
+    """A 10089 refusal exempts ONLY its own contract from the readiness
+    set; it must never truncate the streaming window for the rest of the
+    batch.
+
+    This pins the per-element folding in _stream_batch's poll-loop exit
+    test, which is load-bearing and easy to break in a refactor:
+
+        all(_ticker_ready(t, require)
+            or (req_ids[i] is not None and req_ids[i] in refused_req_ids)
+            for i, t in enumerate(tickers))
+
+    Each ticker passes if it is ready OR ITS OWN reqId was refused; the
+    batch only exits early once every ticker individually passes. Turning
+    the refusal into any batch-wide break would starve stragglers - real
+    greeks have been measured resolving as late as 26s into the window.
+
+    Mixed two-contract batch: the stock is refused with 10089 at subscribe
+    time, the option only receives usable IV on the Nth sleep. Exactly N
+    sleeps proves both directions at once: the loop kept polling for the
+    straggler past the refusal (>= N, no truncation), and it stopped once
+    only the refused contract was left pending (<= N, exemption works -
+    otherwise it would burn all 40 polls waiting on the dead stock line)."""
+    from ib_async import Stock
+
+    LATE_AFTER = 3  # sleeps before the option's IV arrives
+
+    class MixedBatchIB(FakeIB):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.errorEvent = FakeErrorEvent()
+            self.wrapper = SimpleNamespace(reqId2Ticker={})
+            self.sleeps = 0
+            self.late_tickers = []
+            self._req_seq = 900
+
+        def reqTickers(self, *contracts):
+            out = []
+            for c in contracts:
+                if getattr(c, "secType", "") == "STK":
+                    out.append(FakeTicker(c))  # refused: no data, ever
+                else:
+                    out.append(FakeTicker(c, bid=2.90, ask=3.10))  # IV late
+            return out
+
+        def reqMktData(self, contract, *args, **kw):
+            ticker = super().reqMktData(contract, *args, **kw)
+            self._req_seq += 1
+            self.wrapper.reqId2Ticker[self._req_seq] = ticker
+            if getattr(contract, "secType", "") == "STK":
+                self.errorEvent.emit(
+                    self._req_seq, 10089,
+                    "Requested market data requires additional subscription",
+                    contract,
+                )
+            else:
+                self.late_tickers.append(ticker)
+            return ticker
+
+        def sleep(self, seconds):
+            self.sleeps += 1
+            if self.sleeps >= LATE_AFTER:
+                for ticker in self.late_tickers:
+                    ticker.modelGreeks = SimpleNamespace(impliedVol=0.45)
+
+    fake = MixedBatchIB()
+    client = IBKRClient(ib=fake)  # default 10s window = 40 polls
+    [stock] = fake.qualifyContracts(Stock("AAPL", "SMART", "USD"))
+    opt = SimpleNamespace(
+        secType="OPT", symbol="AAPL", right="C", strike=100.0,
+        lastTradeDateOrContractMonth=fake.exps[0],
+    )
+    [opt] = fake.qualifyContracts(opt)
+
+    stock_tkr, opt_tkr = client.snapshot_tickers(stock, opt)
+    assert fake.sleeps == LATE_AFTER, (
+        f"expected exactly {LATE_AFTER} sleeps, got {fake.sleeps}: fewer "
+        "means the refusal truncated the straggler's window, more means "
+        "the refused contract was not exempted from readiness"
+    )
+    assert opt_tkr.modelGreeks is not None \
+        and opt_tkr.modelGreeks.impliedVol == 0.45, \
+        "the late contract must come back resolved"
+    assert stock_tkr.contract is stock, "refused ticker still returned, in order"
+    assert fake.mkt_data_active == [], "both lines must be cancelled"
+    print("10089 refusal exempts only its own contract (no batch starvation) OK")
+
+
 # ------------------------------------------------- fake broker (trading side)
 
 def opt_position(symbol, qty=1.0, sec_type="OPT"):
@@ -238,6 +511,91 @@ def test_build_refusals():
     # bad right config
     refused(FakeTradeIB(), "right", cfg=TradeConfig(right="X"))
     print("build refusals (fail closed) OK")
+
+
+def test_entry_refused_on_absent_quotes():
+    # option greeks stream but a bid/ask pair never arrives: the entry must
+    # refuse, naming the leg, rather than price off marketPrice fallbacks
+    class NoQuoteFakeIB(FakeTradeIB):
+        def reqTickers(self, *contracts):
+            out = super().reqTickers(*contracts)
+            for t in out:
+                if getattr(t.contract, "secType", "") == "OPT":
+                    t.bid = t.ask = float("nan")
+            return out
+
+    fake = NoQuoteFakeIB()
+    try:
+        ob.build_entry_ticket(IBKRClient(ib=fake), "AAPL")
+        raise AssertionError("absent quotes must refuse the entry")
+    except ob.OrderRefused as e:
+        msg = str(e)
+        assert "front leg" in msg and "no bid/ask" in msg, msg
+        assert "stale" not in msg, msg
+    assert fake.mkt_data_active == [], "refusal must not leak subscriptions"
+    print("entry refused on absent quotes OK")
+
+
+class CachedQuoteFakeIB(FakeTradeIB):
+    """Mimics ib_async's session-level Ticker cache (Wrapper.startTicker):
+    reqMktData for an already-subscribed OPTION contract returns the SAME
+    Ticker object, old bid/ask intact, and no fresh quote ticks arrive on
+    the reuse. conIds are stable across qualifications, like real IBKR."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.wrapper = SimpleNamespace(tickers={})
+        self._stable_ids = {}
+
+    def qualifyContracts(self, *contracts):
+        out = super().qualifyContracts(*contracts)
+        for c in out:
+            if getattr(c, "secType", "") != "STK":
+                key = (c.lastTradeDateOrContractMonth, float(c.strike), c.right)
+                c.conId = self._stable_ids.setdefault(
+                    key, 1000 + len(self._stable_ids)
+                )
+        return out
+
+    def reqMktData(self, contract, genericTickList="", snapshot=False,
+                   regulatorySnapshot=False, mktDataOptions=None):
+        if getattr(contract, "secType", "") != "STK":
+            cached = self.wrapper.tickers.get(hash(contract))
+            if cached is not None:
+                self.mkt_data_requests += 1
+                self.mkt_data_active.append(contract)
+                self.mkt_data_max_active = max(
+                    self.mkt_data_max_active, len(self.mkt_data_active)
+                )
+                return cached
+        ticker = super().reqMktData(contract, genericTickList, snapshot,
+                                    regulatorySnapshot, mktDataOptions)
+        if getattr(contract, "secType", "") != "STK":
+            self.wrapper.tickers[hash(contract)] = ticker
+        return ticker
+
+
+def test_entry_refused_on_stale_cached_quotes():
+    # first entry subscribes fresh and must succeed, with quote ages on the
+    # ticket; a second entry for the same legs gets the cached Tickers with
+    # the first entry's bid/ask - live-looking but minutes stale - and must
+    # refuse instead of pricing off them
+    fake = CachedQuoteFakeIB()
+    client = IBKRClient(ib=fake)
+
+    t1 = ob.build_entry_ticket(client, "AAPL")
+    assert t1.front_quote_age_s is not None and t1.front_quote_age_s >= 0
+    assert t1.back_quote_age_s is not None and t1.back_quote_age_s >= 0
+    assert "quote" in ob.format_ticket(t1), "ticket must show quote age"
+
+    try:
+        ob.build_entry_ticket(client, "AAPL")
+        raise AssertionError("stale cached quotes must refuse the entry")
+    except ob.OrderRefused as e:
+        msg = str(e)
+        assert "stale" in msg and "front leg" in msg, msg
+    assert fake.mkt_data_active == [], "refusal must not leak subscriptions"
+    print("entry refused on stale cached quotes OK")
 
 
 def test_construction_cannot_submit():
@@ -843,11 +1201,17 @@ if __name__ == "__main__":
     test_client_defaults_read_only_paper()
     test_client_wraps_injected_fake()
     test_screener_accepts_client_or_raw_fake()
+    test_snapshot_tickers_batches_and_cancels()
+    test_benign_error_filter()
+    test_spot_10089_skips_wait_and_falls_back()
+    test_10089_refusal_exempts_only_its_own_contract()
     test_build_ticket_happy()
     test_build_ticket_put_config()
     test_position_size_max_loss_first()
     test_vega_assertion_enforces_direction()
     test_build_refusals()
+    test_entry_refused_on_absent_quotes()
+    test_entry_refused_on_stale_cached_quotes()
     test_construction_cannot_submit()
     test_sizing_is_max_loss_first()
     test_equity_cap_only_clamps_down()

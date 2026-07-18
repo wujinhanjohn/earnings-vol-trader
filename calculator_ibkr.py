@@ -9,7 +9,7 @@ Modes
 GUI (original workflow):        python calculator_ibkr.py
 Terminal screen (1+ tickers):   python calculator_ibkr.py AAPL MSFT NVDA
 Connection/data diagnostics:    python calculator_ibkr.py --check AAPL
-Options:                        --host 127.0.0.1  --port 7497  --data-type 4
+Options:                        --host 127.0.0.1  --port 7497  --data-type 1
 
 Same three gates and thresholds as the original:
 
@@ -25,8 +25,9 @@ Prerequisites
    Settings > "Enable ActiveX and Socket Clients". Ports:
        TWS paper: 7497      TWS live: 7496
        Gateway paper: 4002  Gateway live: 4001
-3. US options market-data permissions. Free delayed data works with the
-   default MARKET_DATA_TYPE = 4; subscribe to OPRA for live quotes.
+3. US options market-data permissions (OPRA). The default
+   MARKET_DATA_TYPE = 1 (live) is required for option greeks: they arrive
+   only on streaming live requests (see debug_greeks.py / README).
 
 First run: `python calculator_ibkr.py --check AAPL` and compare the
 reported 30-day average volume against any quote site to confirm
@@ -68,6 +69,12 @@ ATM_STRIKE_ATTEMPTS = 3    # nearest strikes to try when qualifying ATM pairs
 MIN_AVG_VOLUME = 1_500_000
 MIN_IV30_RV30 = 1.25
 MAX_TS_SLOPE = -0.00406
+
+# Distinct refusal prefix for a screen ABORTED on partial greeks data
+# (some screened expirations resolved, others did not - a transient IBKR
+# condition). Consumers (main.py screen) key on this prefix to report the
+# ticker as SKIPPED, never as gate-FAILED: a verdict was never computed.
+INCOMPLETE_GREEKS_PREFIX = "Refused: incomplete option greeks"
 
 LOG_FILE = "screener.log"
 logger = logging.getLogger("screener")
@@ -339,6 +346,25 @@ def compute_recommendation(symbol, ib=None, host=None, port=None, data_type=None
                 "Error: no option greeks received. Check market data permissions "
                 "(delayed data must be enabled, or subscribe to OPRA)."
             )
+
+        # HARD FAIL on partial greeks: IV30 and the 45-DTE slope computed
+        # from whichever expirations happened to resolve give the same
+        # stock different gate verdicts run to run (measured: 1-6 of 11
+        # expirations missing in roughly half of live runs). A verdict is
+        # only ever produced from the COMPLETE screened term structure.
+        missing = [exp for exp in sorted(pairs) if exp not in atm_iv]
+        if missing:
+            missing_txt = ", ".join(
+                f"{exp.isoformat()} ({(exp - today).days} DTE)" for exp in missing
+            )
+            msg = (
+                f"{INCOMPLETE_GREEKS_PREFIX}: {len(missing)} of {len(pairs)} "
+                f"screened expiration(s) returned no usable IV ({missing_txt}); "
+                "refusing to compute gate values on a partial term structure. "
+                "This is a transient IBKR data condition - re-run the screen."
+            )
+            logger.warning("%s screen ABORTED (not gate-failed): %s", symbol, msg)
+            return msg
 
         dtes = [(exp - today).days for exp in atm_iv]
         ivs = list(atm_iv.values())
@@ -644,7 +670,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
         "--data-type", type=int, choices=[1, 3, 4], default=None,
-        help="1=live, 3=delayed, 4=delayed-frozen (default)",
+        help="1=live (default), 3=delayed, 4=delayed-frozen",
     )
     args = parser.parse_args(argv)
 

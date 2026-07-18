@@ -47,6 +47,25 @@ OPRA cannot be subscribed on a standalone paper account: you need a funded live 
 Free delayed data does **not** include options greeks, so without OPRA the screener cannot evaluate `iv30_rv30` or the term-structure slope and the tool cannot screen real tickers.
 Run `python main.py check SYMBOL` first: if the `GREEKS` lines report `MISS`, your data permissions are not sufficient yet.
 
+### Benign IBKR errors and stream diagnostics
+
+A few IBKR error codes are cosmetic on this setup and would otherwise flood every run.
+`ibkr_client.py` keeps an explicit allowlist (`BENIGN_ERROR_CODES`), with the evidence for each code documented next to it:
+
+- `10091` fires once per option subscription about top-of-book entitlements, while greeks and quotes stream through regardless.
+- `10089` refuses top-of-book for the stock leg via the API; the spot price falls back to the last daily close.
+- `300` is the teardown echo of cancelling the `10089`-refused stock line that was never established.
+
+Allowlisted codes are hidden from default output and counted; the run ends with a single summary line such as `suppressed: 10091 x22, 10089 x1, 300 x1`.
+Any code not on the allowlist prints exactly as before.
+The filter matches exact codes only and is deliberately never widened into a pattern, so anything new still surfaces.
+
+A subscription refused with `10089` also stops the streaming wait for that contract only, so the spot lookup falls back to the daily close immediately instead of burning the full streaming window.
+The refusal never shortens the window for the other contracts in the batch; late-resolving greeks still get the full wait.
+
+Set `IBKR_STREAM_DIAG=1` to see everything: the suppressed error lines print again, and every `snapshot_tickers` call is followed by a per-contract timing table (first tick, first greeks, final state, per-reqId errors) plus a diagnostic straggler-retry probe.
+Diagnostics are pure observation and never change subscription order, polling, or timeouts.
+
 ## Running the tool
 
 All commands accept `--host`, `--port` (paper ports only), and `--data-type` (1=live, 3=delayed, 4=delayed-frozen).

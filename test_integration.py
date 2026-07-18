@@ -18,7 +18,7 @@ import os
 import tempfile
 from datetime import date
 
-from test_screener import d
+from test_screener import FMT, d
 from test_trader import (
     Capture, FakeEntryIB, no_input_allowed, read_log, scripted_input, tmp_cfg,
 )
@@ -186,6 +186,37 @@ def test_screen_batch_through_cli():
     print("batch screen through the CLI OK")
 
 
+def test_screen_skips_partial_greeks_ticker():
+    # one ticker whose greeks resolve only partially is SKIPPED - visibly
+    # distinct from a gate FAIL - and must not kill the rest of the run
+    class PartialGreeksIB(FakeEntryIB):
+        def reqTickers(self, *contracts):
+            out = super().reqTickers(*contracts)
+            for t in out:
+                c = t.contract
+                if (getattr(c, "secType", "") == "OPT"
+                        and c.symbol == "MSFT"
+                        and c.lastTradeDateOrContractMonth == d(14).strftime(FMT)):
+                    t.modelGreeks = None  # one expiration never resolves IV
+            return out
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.cmd_screen(
+            cli_args("screen", "AAPL", "MSFT", "NVDA", "--earnings", "2026-08-05"),
+            client=IBKRClient(ib=PartialGreeksIB()),
+        )
+    out = buf.getvalue()
+    assert rc == 0, "one aborted ticker must not kill the run"
+    assert "SCREEN SUMMARY: 2 of 3 ticker(s) passed, 1 skipped" in out, out
+    assert "SKIP  MSFT" in out and "PASS  AAPL" in out and "PASS  NVDA" in out
+    assert "FAIL  MSFT" not in out, "a skipped ticker is not a rejected ticker"
+    assert "1 of 4" in out and "re-run" in out, \
+        "the refusal must name the miss count and say it is transient"
+    assert "enter AAPL" in out and "enter NVDA" in out
+    print("screen skips a partial-greeks ticker and completes the rest OK")
+
+
 def test_screen_watchlist_file():
     tmpdir = tempfile.mkdtemp(prefix="straddle_test_")
     path = os.path.join(tmpdir, "watchlist.txt")
@@ -278,6 +309,7 @@ if __name__ == "__main__":
     test_e2e_armed_lifecycle_through_cli()
     test_e2e_unarmed_monitor_alerts_not_closes()
     test_screen_batch_through_cli()
+    test_screen_skips_partial_greeks_ticker()
     test_screen_watchlist_file()
     test_cli_refuses_non_paper_ports_before_connecting()
     test_enter_requires_earnings_date()

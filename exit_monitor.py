@@ -10,8 +10,11 @@ the FIRST of these triggers fires:
   profit target    combo mid >= entry debit * (1 + cfg.profit_target_pct)
   stop loss        combo mid <= entry debit * (1 - cfg.stop_loss_pct)
   guard            the SOLD front leg is ITM with <= cfg.guard_front_dte
-                   day(s) to expiry, OR the legs' quotes/greeks come back
-                   stale/None/NaN - close immediately
+                   day(s) to expiry, OR the legs' QUOTES come back
+                   stale/None/NaN - close immediately. Missing greeks
+                   (IV/vega) are ADVISORY only - printed and logged, never
+                   a trigger: no exit decision consumes them, and greeks
+                   absence is a routine quote-independent IBKR transient
 
 ARMED vs UNARMED (CLAUDE.md rule 3)
 -----------------------------------
@@ -164,37 +167,64 @@ def leg_contracts(record):
 
 
 def combo_quote(client, record):
-    """(combo mid, staleness problems) for one position, valued strictly
-    from API snapshots of the two recorded legs (never a GUI).
+    """(combo mid, pricing problems, greeks problems) for one position,
+    valued strictly from API snapshots of the two recorded legs (never a
+    GUI). combo mid = back mid - front mid (the net debit the spread is
+    worth); it is None unless BOTH leg mids are usable AND fresh.
 
-    combo mid = back mid - front mid (the net debit the spread is worth).
-    Any missing/None/NaN quote or greek is reported as a problem; the mid
-    is None unless BOTH leg mids are usable."""
+    The two problem lists are deliberately separate because they have
+    different consequences (see evaluate_position):
+
+    PRICING problems - missing snapshot, unpriceable mid, or a bid/ask
+    pair that did not arrive in THIS window (client.quote_age; carried-in
+    or last-only data is never used to price an exit). These gate the
+    exit: guard_stale fires, and with no priceable mid the close blocks.
+
+    GREEKS problems - IV or vega missing/NaN. ADVISORY only: no exit
+    decision consumes IV or vega (pricing, profit/stop, and the
+    reduce-only ticket need only the combo mid), and measured IBKR
+    behaviour shows greeks absence is a routine, quote-independent
+    transient of the computation farm - not a reason to force-close a
+    position mid-thesis.
+
+    require='iv+quote' holds the streaming window open until each leg has
+    greeks and a bid/ask pair (greeks-only readiness would break on the
+    first check with zero event-loop time, so fresh ticks could never
+    arrive on reused cached Tickers); on a greeks straggle the window
+    simply runs to the timeout and returns with whatever arrived."""
     front, back = leg_contracts(record)
     try:
-        tickers = {t.contract.conId: t for t in client.snapshot_tickers(front, back)}
+        tickers = {
+            t.contract.conId: t
+            for t in client.snapshot_tickers(front, back, require="iv+quote")
+        }
     except Exception as e:
-        return None, [f"leg snapshot failed ({type(e).__name__}: {e})"]
+        return None, [f"leg snapshot failed ({type(e).__name__}: {e})"], []
 
-    problems, mids = [], {}
+    pricing_problems, greeks_problems, mids = [], [], {}
     for name, leg in (("front", front), ("back", back)):
         tkr = tickers.get(leg.conId)
         if tkr is None:
-            problems.append(f"{name} leg: no market data snapshot")
+            pricing_problems.append(f"{name} leg: no market data snapshot")
             continue
         mid = _mid_price(tkr)
         if mid is None:
-            problems.append(f"{name} leg: no usable quote")
+            pricing_problems.append(f"{name} leg: no usable quote")
+        elif client.quote_age(leg.conId) is None:
+            pricing_problems.append(
+                f"{name} leg: quote did not arrive in this snapshot window "
+                "(carried-in/last-only data is never used to price an exit)"
+            )
         else:
             mids[name] = mid
         iv, _ = _iv_source(tkr)
         if iv is None:
-            problems.append(f"{name} leg: implied vol missing or NaN")
+            greeks_problems.append(f"{name} leg: implied vol missing or NaN")
         if _leg_vega(tkr) is None:
-            problems.append(f"{name} leg: vega missing or NaN")
+            greeks_problems.append(f"{name} leg: vega missing or NaN")
 
     combo_mid = round(mids["back"] - mids["front"], 2) if len(mids) == 2 else None
-    return combo_mid, problems
+    return combo_mid, pricing_problems, greeks_problems
 
 
 def _entry_basis(record):
@@ -232,14 +262,25 @@ def front_leg_guard(client, record, today, cfg=DEFAULTS):
 
 # ---------------------------------------------------------------- triggers
 
-def evaluate_position(client, record, now, cfg=DEFAULTS, startup=False):
+def evaluate_position(client, record, now, cfg=DEFAULTS, startup=False,
+                      print_fn=print):
     """The first trigger that fires for one OPEN position, else None.
 
-    Evaluation order: time -> stale guard -> profit target -> stop ->
-    ITM guard. Time needs no market data, so a dead feed can never mask
-    the primary exit; the stale guard runs before profit/stop because
-    those cannot be trusted on stale quotes."""
-    combo_mid, problems = combo_quote(client, record)
+    Evaluation order: time -> stale guard (PRICING problems only) ->
+    profit target -> stop -> ITM guard. Time needs no market data, so a
+    dead feed can never mask the primary exit; the stale guard runs
+    before profit/stop because those cannot be trusted on stale QUOTES.
+    Greeks problems (missing IV/vega) never trigger and never
+    short-circuit - profit/stop stay reachable on any fresh-mid cycle -
+    but each occurrence is printed and logged as an advisory so a
+    persistent greeks outage stays visible."""
+    combo_mid, pricing_problems, greeks_problems = combo_quote(client, record)
+
+    if greeks_problems:
+        note = "greeks advisory (never a trigger): " + "; ".join(greeks_problems)
+        print_fn(f"NOTE {record.symbol} #{record.order_id}: {note}")
+        log_event(cfg.trade_log_csv, record.symbol, "greeks_advisory",
+                  legs=record.legs, reason=note)
 
     due = time_exit_due_at(record, cfg)
     if now >= due:
@@ -253,10 +294,10 @@ def evaluate_position(client, record, now, cfg=DEFAULTS, startup=False):
                        "reconciled at startup")
         return ExitTrigger("time", reason, combo_mid)
 
-    if problems:
+    if pricing_problems:
         return ExitTrigger(
             "guard_stale",
-            "guard: stale/unusable market data: " + "; ".join(problems),
+            "guard: stale/unusable market data: " + "; ".join(pricing_problems),
             combo_mid,
         )
 
@@ -579,7 +620,8 @@ def check_positions(client, cfg=DEFAULTS, now=None, input_fn=input,
         if record.status != "open":
             continue
         try:
-            trigger = evaluate_position(client, record, now, cfg, startup=startup)
+            trigger = evaluate_position(client, record, now, cfg,
+                                        startup=startup, print_fn=print_fn)
         except Exception as e:
             msg = (
                 f"could not evaluate {record.symbol} #{record.order_id} "
